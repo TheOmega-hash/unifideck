@@ -238,53 +238,8 @@ class EpicConnector(Store):
             logger.error(f"Error logging out from Epic: {e}")
             return {'success': False, 'error': str(e)}
 
-    def _should_filter_game(self, game_data: dict) -> bool:
-        """Check if a game should be filtered from library.
-        
-        Filters out:
-        - Unreal Engine assets/plugins/projects (namespace='ue' or matching categories)
-        - Mods (category path='mods')
-        - Mobile-only games (all platforms are Android/iOS)
-        
-        Based on Heroic Games Launcher's filtering logic.
-        """
-        metadata = game_data.get('metadata', {})
-        
-        # Filter 1: Unreal Engine namespace
-        if metadata.get('namespace') == 'ue':
-            logger.debug(f"[Epic] Filtered (UE namespace): {game_data.get('app_title')}")
-            return True
-        
-        # Filter 2: UE categories (assets, plugins, projects)
-        ue_categories = ['assets', 'asset-format', 'plugins', 'projects']
-        categories = metadata.get('categories', [])
-        for cat in categories:
-            if cat.get('path') in ue_categories:
-                logger.debug(f"[Epic] Filtered (UE category): {game_data.get('app_title')}")
-                return True
-        
-        # Filter 3: Mods
-        for cat in categories:
-            if cat.get('path') == 'mods':
-                logger.debug(f"[Epic] Filtered (mod): {game_data.get('app_title')}")
-                return True
-        
-        # Filter 4: Mobile-only games
-        release_info = metadata.get('releaseInfo', [])
-        if release_info:
-            all_mobile = all(
-                info.get('platform', []) and
-                all(p in ('Android', 'iOS') for p in info.get('platform', []))
-                for info in release_info
-            )
-            if all_mobile:
-                logger.debug(f"[Epic] Filtered (mobile-only): {game_data.get('app_title')}")
-                return True
-        
-        return False
-
     async def get_library(self) -> List[Game]:
-        """Get Epic Games library via legendary"""
+        """Get Epic Games library via legendary - excludes Unreal Engine plugins"""
         if not self.legendary_bin:
             logger.warning("Legendary CLI not found")
             return []
@@ -303,23 +258,43 @@ class EpicConnector(Store):
 
             games_data = json.loads(stdout.decode())
             games = []
-            filtered_count = 0
 
             for game_data in games_data:
-                # Filter out UE assets, plugins, mods, and mobile-only games
-                if self._should_filter_game(game_data):
-                    filtered_count += 1
+                app_name = game_data.get('app_name', '')
+                app_title = game_data.get('app_title', '')
+                
+                # Filter out Unreal Engine plugins and non-game items
+                # Skip items with .ue.project in app_name (Unreal Engine plugins)
+                if '.ue.project' in app_name.lower():
+                    logger.debug(f"Skipping Unreal Engine plugin: {app_title} ({app_name})")
                     continue
                 
+                # Skip items that start with "UE_" (common Unreal Engine prefix)
+                if app_name.startswith('UE_'):
+                    logger.debug(f"Skipping UE item: {app_title} ({app_name})")
+                    continue
+                
+                # Additional filter: Check metadata for non-installable items
+                metadata = game_data.get('metadata', {})
+                if metadata:
+                    categories = metadata.get('categories', [])
+                    if categories:
+                        # Skip if categorized as plugin, asset, or tool
+                        category_list = [c.get('path', '').lower() for c in categories if isinstance(c, dict)]
+                        skip_categories = ['plugins', 'assets', 'tools', 'marketplace']
+                        if any(skip_cat in cat for skip_cat in skip_categories for cat in category_list):
+                            logger.debug(f"Skipping non-game item by category: {app_title} ({app_name})")
+                            continue
+                
                 game = Game(
-                    id=game_data.get('app_name', ''),
-                    title=game_data.get('app_title', ''),
+                    id=app_name,
+                    title=app_title,
                     store='epic',
                     is_installed=False  # legendary list shows all games, not just installed
                 )
                 games.append(game)
 
-            logger.info(f"Found {len(games)} Epic games (filtered {filtered_count} UE/plugin/mod items)")
+            logger.info(f"Found {len(games)} Epic games (filtered out non-game items)")
             return games
 
         except Exception as e:
@@ -360,17 +335,48 @@ class EpicConnector(Store):
 
             games_data = json.loads(stdout.decode())
             
-            # Convert list to dict keyed by app_name
+            # Convert list to dict keyed by app_name, with same filters as get_library()
             installed_map = {}
+            filtered_count = 0
+            
             for g in games_data:
-                app_name = g.get('app_name')
-                if app_name:
-                    installed_map[app_name] = g
+                app_name = g.get('app_name', '')
+                app_title = g.get('app_title', '')
+                
+                if not app_name:
+                    continue
+                
+                # Apply same filters as get_library() to maintain consistency
+                # Filter out Unreal Engine plugins
+                if '.ue.project' in app_name.lower():
+                    logger.debug(f"[Installed] Skipping UE plugin: {app_title} ({app_name})")
+                    filtered_count += 1
+                    continue
+                
+                if app_name.startswith('UE_'):
+                    logger.debug(f"[Installed] Skipping UE item: {app_title} ({app_name})")
+                    filtered_count += 1
+                    continue
+                
+                # Check metadata categories
+                metadata = g.get('metadata', {})
+                if metadata:
+                    categories = metadata.get('categories', [])
+                    if categories:
+                        category_list = [c.get('path', '').lower() for c in categories if isinstance(c, dict)]
+                        skip_categories = ['plugins', 'assets', 'tools', 'marketplace']
+                        if any(skip_cat in cat for skip_cat in skip_categories for cat in category_list):
+                            logger.debug(f"[Installed] Skipping non-game by category: {app_title} ({app_name})")
+                            filtered_count += 1
+                            continue
+                
+                installed_map[app_name] = g
 
             # Cache the result
             _legendary_installed_cache['data'] = installed_map
             _legendary_installed_cache['timestamp'] = current_time
-
+            
+            logger.info(f"Found {len(installed_map)} installed Epic games (filtered out {filtered_count} non-game items)")
             return installed_map
 
         except Exception as e:
@@ -587,17 +593,6 @@ class EpicConnector(Store):
                             exe_path = os.path.join(install_path, executable)
                             logger.info(f"[Epic] Successfully installed {game_id} to {install_path}")
                             logger.info(f"[Epic] Executable: {exe_path}")
-                            
-                            # FIX 3: Validate executable exists before returning success
-                            if not os.path.isfile(exe_path):
-                                logger.warning(f"[Epic] Manifest exe not found: {exe_path}, trying fallback")
-                                fallback_exe = self._find_executable_fallback(install_path)
-                                if fallback_exe and os.path.isfile(fallback_exe):
-                                    exe_path = fallback_exe
-                                    executable = os.path.relpath(exe_path, install_path)
-                                    logger.info(f"[Epic] Using fallback exe: {exe_path}")
-                                else:
-                                    logger.error(f"[Epic] No valid executable found for {game_id}")
                             
                             # Write manifest for recovery after plugin reinstall
                             try:
